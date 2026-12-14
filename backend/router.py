@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Uploa
 from fastapi.responses import FileResponse
 
 from backend.auth_deps import require_auth, require_role
-from .services import accessory_scenes, cluster_events, machine_led_automation
+from .services import accessory_scenes, cluster_events, home_assistant_service, machine_led_automation
 from .services.accessory_service import (
     discover_arduino_boards,
     get_accessory_connection,
@@ -17,6 +17,7 @@ from .services.accessory_service import (
     list_usb_arduino_ports,
     probe_wifi_board,
     register_accessory,
+    register_home_assistant_entities,
     rename_accessory,
     set_accessory_led_color,
     set_accessory_power,
@@ -235,6 +236,67 @@ async def accessory_register_endpoint(
         raise HTTPException(status_code=400, detail=str(e))
 
     return entry
+
+
+# ── Integración con Home Assistant ──
+#
+# Una conexión compartida (base_url + token) guardada una sola vez, un listado
+# de entidades controlables para darlas de alta sin teclear entity_id, y un
+# alta en lote. El token nunca se devuelve: public_connection() solo dice si
+# está configurado y la URL.
+
+@router.get("/api/accessories/home-assistant/connection")
+async def ha_connection_get_endpoint(user: dict = Depends(require_role("admin"))):
+    return home_assistant_service.public_connection()
+
+
+@router.post("/api/accessories/home-assistant/connection")
+async def ha_connection_save_endpoint(
+    base_url: str = Form(""),
+    token: str = Form(""),
+    user: dict = Depends(require_role("admin")),
+):
+    base_url = base_url.strip()
+    token = token.strip()
+    if not base_url or not token:
+        raise HTTPException(status_code=400, detail="La URL y el token son obligatorios")
+    home_assistant_service.save_connection(base_url, token)
+    return home_assistant_service.public_connection()
+
+
+@router.delete("/api/accessories/home-assistant/connection")
+async def ha_connection_clear_endpoint(user: dict = Depends(require_role("admin"))):
+    home_assistant_service.clear_connection()
+    return {"configured": False, "base_url": ""}
+
+
+@router.get("/api/accessories/home-assistant/entities")
+async def ha_entities_endpoint(user: dict = Depends(require_role("admin"))):
+    if home_assistant_service.get_connection() is None:
+        raise HTTPException(status_code=400, detail="No hay una conexión a Home Assistant guardada")
+    loop = asyncio.get_event_loop()
+    try:
+        entities = await loop.run_in_executor(None, home_assistant_service.list_entities)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"entities": entities}
+
+
+@router.post("/api/accessories/home-assistant/bulk")
+async def ha_bulk_endpoint(
+    entries: str = Form(...),
+    user: dict = Depends(require_role("admin")),
+):
+    """Registra varias entidades de HA a la vez. `entries` es un JSON con una
+    lista de {entity_id, name?}; el nombre cae al entity_id si no viene."""
+    try:
+        parsed = json.loads(entries)
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="El campo 'entries' no es un JSON válido")
+    if not isinstance(parsed, list):
+        raise HTTPException(status_code=400, detail="'entries' debe ser una lista")
+    created, skipped = register_home_assistant_entities(parsed)
+    return {"created": created, "skipped": skipped}
 
 
 @router.post("/api/accessories/arduino/lighting")

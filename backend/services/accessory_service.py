@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from . import board_pinmap_service
+from . import home_assistant_service
 from .activity_log import log_event
 
 logger = logging.getLogger(__name__)
@@ -75,11 +76,34 @@ def _tasmota_set_state(config: Dict[str, Any], on: bool) -> bool:
     return data.get(_tasmota_power_key(config)) == ("ON" if on else "OFF")
 
 
+def _ha_credentials(config: Dict[str, Any]) -> tuple:
+    """base_url y token del accesorio Home Assistant.
+
+    Primero la config inline (accesorios dados de alta antes de la conexión
+    compartida); si no traen credenciales, se resuelven de la conexión
+    compartida (home_assistant_service). Devuelve (None, None) si no hay
+    credenciales en ningún lado: el accesorio queda sin poder hablar con HA
+    hasta que se guarde una conexión.
+    """
+    base_url = (config.get("base_url") or "").strip().rstrip("/")
+    token = (config.get("token") or "").strip()
+    if base_url and token:
+        return base_url, token
+    connection = home_assistant_service.get_connection()
+    if connection is None:
+        return None, None
+    return connection["base_url"], connection["token"]
+
+
 def _ha_get_state(config: Dict[str, Any]) -> Optional[bool]:
+    base_url, token = _ha_credentials(config)
+    if not base_url or not token:
+        logger.warning(f"[{config.get('entity_id')}] Accesorio Home Assistant sin conexión configurada")
+        return None
     try:
         response = requests.get(
-            f"{config['base_url'].rstrip('/')}/api/states/{config['entity_id']}",
-            headers={"Authorization": f"Bearer {config['token']}"},
+            f"{base_url}/api/states/{config['entity_id']}",
+            headers={"Authorization": f"Bearer {token}"},
             timeout=HTTP_TIMEOUT,
         )
         response.raise_for_status()
@@ -91,13 +115,17 @@ def _ha_get_state(config: Dict[str, Any]) -> Optional[bool]:
 
 
 def _ha_set_state(config: Dict[str, Any], on: bool) -> bool:
+    base_url, token = _ha_credentials(config)
+    if not base_url or not token:
+        logger.warning(f"[{config.get('entity_id')}] Accesorio Home Assistant sin conexión configurada")
+        return False
     domain = config["entity_id"].split(".")[0]
     service = "turn_on" if on else "turn_off"
     try:
         response = requests.post(
-            f"{config['base_url'].rstrip('/')}/api/services/{domain}/{service}",
+            f"{base_url}/api/services/{domain}/{service}",
             headers={
-                "Authorization": f"Bearer {config['token']}",
+                "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
             },
             json={"entity_id": config["entity_id"]},
@@ -496,7 +524,11 @@ DRIVERS: Dict[str, Dict[str, Any]] = {
         "set_state": _tasmota_set_state,
     },
     "home_assistant": {
-        "required": ("base_url", "token", "entity_id"),
+        # Con la conexión compartida (home_assistant_service) basta el
+        # entity_id: base_url y token salen de ahí. Los accesorios viejos que
+        # todavía traen base_url/token inline siguen funcionando
+        # (_ha_credentials da prioridad a la config inline).
+        "required": ("entity_id",),
         "get_state": _ha_get_state,
         "set_state": _ha_set_state,
     },
@@ -873,6 +905,37 @@ def register_accessory(name: str, kind: str, driver: str, config: Dict[str, Any]
     logger.info(f"Accesorio registrado: {name} ({driver}, {entry['kind']})")
     log_event(entry["id"], entry["name"], "registered", {"kind": entry["kind"], "driver": driver})
     return _public(entry)
+
+
+def register_home_assistant_entities(entries: List[Dict[str, Any]]) -> tuple:
+    """Registra varias entidades de Home Assistant de una sola vez.
+
+    Cada una se da de alta como accesorio ``driver="home_assistant"`` con solo
+    el ``entity_id`` (base_url/token salen de la conexión compartida). Devuelve
+    ``(creados, omitidos)``: ``creados`` son los accesorios nuevos y
+    ``omitidos`` los ``entity_id`` que ya estaban registrados, para no duplicar
+    un accesorio si el usuario vuelve a elegir la misma entidad.
+    """
+    existing = {
+        (e.get("config") or {}).get("entity_id")
+        for e in _load_registry()
+        if e.get("driver") == "home_assistant"
+    }
+    created: List[Dict[str, Any]] = []
+    skipped: List[str] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        entity_id = (item.get("entity_id") or "").strip()
+        if not entity_id:
+            continue
+        if entity_id in existing:
+            skipped.append(entity_id)
+            continue
+        name = (item.get("name") or "").strip() or entity_id
+        created.append(register_accessory(name, "other", "home_assistant", {"entity_id": entity_id}))
+        existing.add(entity_id)
+    return created, skipped
 
 
 def unregister_accessory(accessory_id: str) -> bool:

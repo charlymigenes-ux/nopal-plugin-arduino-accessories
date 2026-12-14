@@ -87,6 +87,7 @@ firmware_flash_service = sys.modules[f"{_NAMESPACE}.pkg.services.firmware_flash_
 board_pinmap_service = sys.modules[f"{_NAMESPACE}.pkg.services.board_pinmap_service"]
 machine_led_automation = sys.modules[f"{_NAMESPACE}.pkg.services.machine_led_automation"]
 cluster_events = sys.modules[f"{_NAMESPACE}.pkg.services.cluster_events"]
+home_assistant_service = sys.modules[f"{_NAMESPACE}.pkg.services.home_assistant_service"]
 
 
 @pytest.fixture(scope="session")
@@ -142,5 +143,8 @@ def isolated_registries(tmp_path, monkeypatch):
     # escribiría en el data/ real del checkout la primera vez que un test
     # toque un endpoint de clúster.
     monkeypatch.setattr(cluster_events, "CONFIG_PATH", tmp_path / "cluster_events.json")
+    # Conexión compartida de Home Assistant: mismo criterio, nunca tocar el
+    # data/ real (y el token no debe quedar escrito en el checkout).
+    monkeypatch.setattr(home_assistant_service, "CONNECTION_PATH", tmp_path / "home_assistant.json")
     machine_led_automation._last_applied_state.clear()
     yield tmp_path
